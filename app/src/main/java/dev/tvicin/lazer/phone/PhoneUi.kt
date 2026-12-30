@@ -60,18 +60,24 @@ import dev.tvicin.lazer.ui.Sym
 fun PhoneScreen(a: PhoneActivity) {
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
         Box(Modifier.fillMaxSize().safeDrawingPadding()) {
-            when (a.stage) {
+            if (a.control) Control(a) else when (a.stage) {
                 Stage.Search -> Search(a)
                 Stage.Connecting -> Column(Modifier.fillMaxSize(), Arrangement.Center, Alignment.CenterHorizontally) {
                     CircularProgressIndicator()
                     Text("${a.tvName.removePrefix(NAME_PREFIX)} ile bağlanılıyor", Modifier.padding(top = 24.dp), style = MaterialTheme.typography.titleMedium)
                 }
-                Stage.Code -> Code(a)
+                Stage.Code -> CodeEntry(a.tvName.removePrefix(NAME_PREFIX), a.wrongCode, false, a::sendCode)
                 Stage.Remote -> if (a.away) Away(a) else Remote(a)
             }
         }
     }
-    BackHandler(a.stage != Stage.Search) { if (a.stage == Stage.Remote && !a.away) a.key("back") else a.leave() }
+    BackHandler(a.control || a.stage != Stage.Search) {
+        when {
+            a.control -> a.closeControl()
+            a.stage == Stage.Remote && !a.away -> a.key("back")
+            else -> a.leave()
+        }
+    }
 }
 
 @Composable
@@ -79,21 +85,27 @@ private fun Search(a: PhoneActivity) {
     val c = MaterialTheme.colorScheme
     Column(Modifier.fillMaxSize().padding(24.dp)) {
         Text("TV'ni seç", Modifier.padding(top = 48.dp), style = MaterialTheme.typography.displaySmall, fontWeight = FontWeight.Medium)
-        Text("TV'de Lazer açık olmalı ve ikisi aynı Wi-Fi'da bulunmalı.", Modifier.padding(top = 12.dp, bottom = 32.dp),
+        Text("İkisi aynı Wi-Fi'da olmalı. TV'de Lazer kapalıysa telefonun kumanda olur.", Modifier.padding(top = 12.dp, bottom = 32.dp),
             style = MaterialTheme.typography.bodyLarge, color = c.onSurfaceVariant)
         a.error?.let {
             Surface(Modifier.fillMaxWidth().padding(bottom = 16.dp), RoundedCornerShape(16.dp), c.errorContainer) { Text(it, Modifier.padding(16.dp), color = c.onErrorContainer) }
         }
         if (!a.laser.available) Text("Bu telefonda jiroskop yok, lazer çalışmaz.", color = c.error)
-        a.tvs.keys.sorted().forEach { n ->
-            Surface(Modifier.fillMaxWidth().padding(bottom = 8.dp).clip(RoundedCornerShape(24.dp)).clickable { a.connect(n) }, color = c.secondaryContainer) {
-                Row(Modifier.padding(20.dp), verticalAlignment = Alignment.CenterVertically) {
+        val names = (a.tvs.keys.map { it.removePrefix(NAME_PREFIX) } + a.remotes.keys).distinct().sorted()
+        names.forEach { n ->
+            val lazer = NAME_PREFIX + n in a.tvs
+            Surface(Modifier.fillMaxWidth().padding(bottom = 8.dp).clip(RoundedCornerShape(24.dp)).clickable { if (lazer) a.connect(NAME_PREFIX + n) else a.openControl(n) }, color = c.secondaryContainer) {
+                Row(Modifier.padding(start = 20.dp, end = 12.dp, top = 12.dp, bottom = 12.dp).heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
                     Sym(R.drawable.ic_tv, null, Modifier.size(28.dp), c.onSecondaryContainer)
-                    Text(n.removePrefix(NAME_PREFIX), Modifier.padding(start = 16.dp), style = MaterialTheme.typography.titleLarge, color = c.onSecondaryContainer)
+                    Column(Modifier.weight(1f).padding(horizontal = 16.dp)) {
+                        Text(n, style = MaterialTheme.typography.titleLarge, color = c.onSecondaryContainer)
+                        if (!lazer) Text("Kumanda olarak bağlan", style = MaterialTheme.typography.bodyMedium, color = c.onSecondaryContainer)
+                    }
+                    if (lazer && n in a.remotes) FilledIconButton({ a.openControl(n) }, Modifier.size(48.dp)) { Sym(R.drawable.ic_remote, "$n kumandasını aç") }
                 }
             }
         }
-        if (a.tvs.isEmpty()) Row(verticalAlignment = Alignment.CenterVertically) {
+        if (names.isEmpty()) Row(verticalAlignment = Alignment.CenterVertically) {
             CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 3.dp)
             Text("TV aranıyor", Modifier.padding(start = 16.dp), style = MaterialTheme.typography.bodyLarge)
         }
@@ -113,26 +125,33 @@ private fun Away(a: PhoneActivity) {
         Button({ a.openTv() }, Modifier.fillMaxWidth().height(72.dp), enabled = !a.opening) {
             Text(if (a.opening) "Açılıyor" else "TV'de aç", style = MaterialTheme.typography.titleLarge)
         }
+        ControlButton(a)
         TextButton({ a.leave() }, Modifier.padding(top = 8.dp)) { Text("Bağlantıyı kes") }
     }
 }
 
+/** [hex]: TV'nin kendi kumanda servisi kodda A-F harflerini de kullanır. */
 @Composable
-private fun Code(a: PhoneActivity) {
+internal fun CodeEntry(tv: String, wrong: Boolean, hex: Boolean, send: (String) -> Unit) {
     var code by remember { mutableStateOf("") }
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { focus.requestFocus() }
-    LaunchedEffect(a.wrongCode) { if (a.wrongCode) code = "" }
+    LaunchedEffect(wrong) { if (wrong) code = "" }
     Column(Modifier.fillMaxSize().padding(24.dp)) {
         Text("Kodu yaz", Modifier.padding(top = 48.dp), style = MaterialTheme.typography.displaySmall, fontWeight = FontWeight.Medium)
-        Text("${a.tvName.removePrefix(NAME_PREFIX)} ekranında 6 haneli bir kod görünüyor.", Modifier.padding(top = 12.dp, bottom = 32.dp),
+        Text("$tv ekranında 6 haneli bir kod görünüyor." + if (hex) " Kumandayı bir kez eşleştirmen yeterli." else "", Modifier.padding(top = 12.dp, bottom = 32.dp),
             style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
         OutlinedTextField(
-            code, { v -> code = v.filter(Char::isDigit).take(6); if (code.length == 6) a.sendCode(code) },
-            Modifier.fillMaxWidth().focusRequester(focus), singleLine = true, isError = a.wrongCode,
-            supportingText = { if (a.wrongCode) Text("Kod yanlış, tekrar dene") },
+            code, { v ->
+                code = v.uppercase(java.util.Locale.ROOT).filter { it in '0'..'9' || hex && it in 'A'..'F' }.take(6)
+                if (code.length == 6) send(code)
+            },
+            Modifier.fillMaxWidth().focusRequester(focus), singleLine = true, isError = wrong,
+            supportingText = { if (wrong) Text("Kod yanlış, tekrar dene") },
             textStyle = MaterialTheme.typography.headlineLarge.copy(textAlign = TextAlign.Center, letterSpacing = 8.sp),
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword), shape = RoundedCornerShape(20.dp),
+            keyboardOptions = if (hex) KeyboardOptions(KeyboardCapitalization.Characters, autoCorrectEnabled = false, keyboardType = KeyboardType.Password)
+                else KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+            shape = RoundedCornerShape(20.dp),
         )
     }
 }
@@ -160,6 +179,7 @@ private fun Remote(a: PhoneActivity) {
                     DropdownMenu(menu, { menu = false }, shape = RoundedCornerShape(20.dp)) {
                         MenuRow(R.drawable.ic_mouse, "Sağ tık", a.cursorOn) { menu = false; a.button(2, true); a.button(2, false) }
                         MenuRow(R.drawable.ic_keyboard, "Klavye") { menu = false; typing = true }
+                        MenuRow(R.drawable.ic_remote, "TV kumandası", a.hasRemote()) { menu = false; a.openControl() }
                         MenuRow(R.drawable.ic_settings, "Ayarlar") { menu = false; settings = true }
                     }
                 }

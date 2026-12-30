@@ -39,6 +39,12 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
             </intent-filter>
+            <!-- Telefon, TV'nin kendi kumanda servisi üzerinden Lazer'i bu adresle açar. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="lazer" android:host="open" />
+            </intent-filter>
         </activity>
         <service android:name=".tv.StandbyService" android:exported="false" android:foregroundServiceType="connectedDevice" />
         <activity

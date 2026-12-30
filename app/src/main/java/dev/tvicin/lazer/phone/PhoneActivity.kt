@@ -3,10 +3,11 @@ package dev.tvicin.lazer.phone
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
-import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.WindowManager
@@ -25,12 +26,19 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
+import dev.tvicin.lazer.net.Finder
+import dev.tvicin.lazer.net.NAME_PREFIX
 import dev.tvicin.lazer.net.PhoneClient
+import dev.tvicin.lazer.net.REMOTE_SERVICE
 import dev.tvicin.lazer.net.SERVICE
+import dev.tvicin.lazer.net.TvRemote
+import dev.tvicin.lazer.net.address
 import dev.tvicin.lazer.ui.AppTheme
 import org.json.JSONObject
 
 enum class Stage { Search, Connecting, Code, Remote }
+/** TV'nin kendi kumanda servisiyle bağlantı; Lazer bağlantısından ([Stage]) bağımsızdır. */
+enum class Link { Off, Connecting, Code, On }
 /** at: konumun alındığı an; arada geçen süre telefonda hesaplanır. */
 class Media(val title: String, val playing: Boolean, val pos: Double, val dur: Double, val muted: Boolean, val rate: Double, val at: Long)
 class Option(val id: Any, val label: String, val on: Boolean)
@@ -39,17 +47,47 @@ data class Subs(val mode: String = "own", val size: Int = 100, val color: String
 class TvTab(val id: Int, val title: String, val url: String)
 class Field(val value: String, val password: Boolean, val omni: Boolean)
 
-class PhoneActivity : ComponentActivity(), PhoneClient.Listener, NsdManager.DiscoveryListener {
+class PhoneActivity : ComponentActivity(), PhoneClient.Listener, TvRemote.Listener {
     private lateinit var client: PhoneClient
     lateinit var laser: Laser
-    private val nsd by lazy { getSystemService(NsdManager::class.java) }
+    private lateinit var remote: TvRemote
     private val prefs by lazy { getSharedPreferences("ui", Context.MODE_PRIVATE) }
-    private val watchers = HashMap<String, NsdManager.ServiceInfoCallback>()
+    private var finders = emptyList<Finder>()
     private var wifi: WifiManager.WifiLock? = null
-    private var discovering = false
     private var auto = true
+    private var front = false
+    private var lasing = false
+    private val main = Handler(Looper.getMainLooper())
 
     val tvs = mutableStateMapOf<String, NsdServiceInfo>()
+    /** Kendi kumanda servisi açık TV'ler; adları Lazer öneki taşımaz. */
+    val remotes = mutableStateMapOf<String, NsdServiceInfo>()
+    var control by mutableStateOf(false)
+        private set
+    var link by mutableStateOf(Link.Off)
+        private set
+    var remoteName by mutableStateOf("")
+        private set
+    var remoteError by mutableStateOf<String?>(null)
+        private set
+    /** Kumanda bağlıyken gösterilen uyarı; [remoteError] ise bağlantının neden koptuğunu söyler. */
+    var remoteNote by mutableStateOf<String?>(null)
+        private set
+    var remoteWrong by mutableStateOf(false)
+        private set
+    var tvOn by mutableStateOf(true)
+        private set
+    var remoteDraft by mutableStateOf(TextFieldValue(""))
+        private set
+    /** TV'de yazı alanı seçili. */
+    var remoteField by mutableStateOf(false)
+        private set
+    private var remoteTyped = 0L
+    private var remoteAt: NsdServiceInfo? = null
+    /** Kumanda kendiliğinden açıldıysa Lazer TV'de açılınca kendiliğinden kapanır. */
+    private var controlAuto = false
+    private var wantLazer = false
+    private var resumeCursor = false
     var stage by mutableStateOf(Stage.Search)
     var tvName by mutableStateOf("")
     var error by mutableStateOf<String?>(null)
@@ -105,6 +143,7 @@ class PhoneActivity : ComponentActivity(), PhoneClient.Listener, NsdManager.Disc
         super.onCreate(b)
         enableEdgeToEdge()
         client = PhoneClient(this, this)
+        remote = TvRemote(this, this)
         laser = Laser(this) { x, y -> client.move(x, y) }
         updateSpan(prefs.getFloat("span", 34f))
         setContent {
@@ -116,9 +155,12 @@ class PhoneActivity : ComponentActivity(), PhoneClient.Listener, NsdManager.Disc
 
     override fun onStart() {
         super.onStart()
+        front = true
         auto = true
-        discovering = true
-        nsd.discoverServices(SERVICE, NsdManager.PROTOCOL_DNS_SD, this)
+        val fail = { e: Int -> error = "Ağ taraması başlatılamadı ($e)" }
+        finders = listOf(Finder(this, SERVICE, tvs, ::onLazerFound, fail), Finder(this, REMOTE_SERVICE, remotes, ::onRemoteFound, fail))
+        finders.forEach(Finder::start)
+        if (control) linkRemote()
         @Suppress("DEPRECATION")
         wifi = (applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager)
             .createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "lazer").apply { acquire() }
@@ -126,27 +168,37 @@ class PhoneActivity : ComponentActivity(), PhoneClient.Listener, NsdManager.Disc
 
     override fun onStop() {
         super.onStop()
-        if (discovering) runCatching { nsd.stopServiceDiscovery(this) }
-        discovering = false
-        watchers.values.forEach { runCatching { nsd.unregisterServiceInfoCallback(it) } }
-        watchers.clear(); tvs.clear()
+        finders.forEach(Finder::stop)
+        front = false
+        remote.close(); link = Link.Off
         leave()
         wifi?.release(); wifi = null
     }
 
+    override fun onDestroy() { remote.close(); super.onDestroy() }
+
+    /** Sensör yalnızca imleç bizdeyken ve TV'de işe yararken çalışır. */
+    private fun syncLaser() {
+        val on = front && !control && stage == Stage.Remote && !away && cursorOn
+        if (on == lasing) return
+        lasing = on
+        if (on) laser.start() else laser.stop()
+    }
+
     fun connect(name: String) {
         val i = tvs[name] ?: return
-        val host = i.hostAddresses.firstOrNull { it is java.net.Inet4Address } ?: i.hostAddresses.firstOrNull() ?: return
+        val host = i.address() ?: return
         tvName = name; error = null; stage = Stage.Connecting
         client.connect(name, host, i.port)
     }
 
     fun leave() {
         auto = false
-        client.close(); laser.stop(); voice.cancel(); voice.error = null
+        client.close(); voice.cancel(); voice.error = null
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         autoStopReady = true; mediaGoneAt = 0L
         field = null; media = null; spoken = null; away = false; opening = false; stage = Stage.Search
+        syncLaser()
     }
 
     fun sendCode(c: String) { wrongCode = false; client.send(JSONObject().put("code", c)) }
@@ -159,7 +211,91 @@ class PhoneActivity : ComponentActivity(), PhoneClient.Listener, NsdManager.Disc
     fun setPage(w: Int) { pageWidth = w; client.send(JSONObject().put("t", "width").put("v", w)) }
     fun setUi(s: Float) { tvUi = s; client.send(JSONObject().put("t", "ui").put("v", s.toDouble())) }
 
-    fun openTimedOut() { opening = false }
+    // --- TV'nin kendi kumandası ---
+    private fun onLazerFound(name: String) {
+        if (stage != Stage.Search) return
+        if (control) { if (name == NAME_PREFIX + remoteName && (wantLazer || controlAuto && client.known(name))) connect(name) }
+        else if (auto && client.known(name)) { auto = false; connect(name) }
+    }
+
+    /** Lazer'e öncelik tanınır; kısa sürede bulunmazsa daha önce eşleşmiş TV'nin kumandası açılır. */
+    private fun onRemoteFound(name: String) {
+        if (control && name == remoteName) remoteAt = remotes[name]
+        main.postDelayed({ if (front && auto && stage == Stage.Search && remote.known(name)) openControl(name, true) }, 2000)
+    }
+
+    /** Seçili TV kumanda servisini de sunuyor mu? */
+    fun hasRemote() = tvName.removePrefix(NAME_PREFIX) in remotes
+    fun remoteKnown() = remote.known(remoteName)
+
+    fun openControl(name: String = tvName.removePrefix(NAME_PREFIX), byItself: Boolean = false) {
+        if (control) return
+        remoteAt = remotes[name] ?: return
+        remoteName = name; controlAuto = byItself; control = true
+        // Yön tuşlarıyla gezerken lazer imleci ekranda kalmasın.
+        if (stage == Stage.Remote && !away && cursorOn) { toggleCursor(); resumeCursor = true }
+        syncLaser()
+        linkRemote()
+    }
+
+    fun linkRemote() {
+        if (!front) return
+        val at = remoteAt ?: return
+        val host = at.address() ?: return
+        remoteError = null; remoteWrong = false; link = Link.Connecting
+        remote.connect(remoteName, host, at.port)
+    }
+
+    fun closeControl() {
+        if (!control) return
+        remote.close()
+        auto = false
+        control = false; controlAuto = false; wantLazer = false; opening = false; link = Link.Off; remoteError = null; remoteNote = null
+        remoteDraft = TextFieldValue(""); remoteField = false
+        if (resumeCursor && stage == Stage.Remote && !cursorOn) toggleCursor()
+        resumeCursor = false
+        syncLaser()
+    }
+
+    fun sendRemoteCode(c: String) { remoteWrong = false; remote.code(c) }
+    fun remoteKey(code: Int, direction: Int = 3) { remoteNote = null; remote.key(code, direction) }
+    fun remoteEdit(n: TextFieldValue) {
+        val o = remoteDraft.text
+        remoteDraft = n
+        if (o == n.text) return
+        remoteTyped = SystemClock.elapsedRealtime()
+        remote.text(o, n.text)
+    }
+
+    /** Lazer'i TV'de öne getirir. Lazer hiç çalışmıyorsa bile TV'nin kumanda servisi başlatabilir. */
+    fun openLazer() {
+        remoteNote = null
+        if (stage == Stage.Remote && !away) { closeControl(); return }
+        remote.launch("lazer://open")
+        wantLazer = true; opening = true
+        val name = NAME_PREFIX + remoteName
+        if (stage == Stage.Search && name in tvs) connect(name)
+    }
+
+    override fun onRemoteCode(wrong: Boolean) { remoteWrong = wrong; link = Link.Code }
+    override fun onRemoteReady() { link = Link.On }
+    override fun onRemotePower(on: Boolean) { tvOn = on }
+    override fun onRemoteField(value: String?) {
+        remoteField = value != null
+        // Telefonda yazılanın geç gelen yankısı imleci ve metni geri almasın.
+        if (SystemClock.elapsedRealtime() - remoteTyped < 1500 || value.orEmpty() == remoteDraft.text) return
+        remoteDraft = TextFieldValue(value.orEmpty(), TextRange(value.orEmpty().length))
+    }
+    override fun onRemoteClosed(reason: String) {
+        link = Link.Off; remoteError = reason
+        // TV açamadığı adrese bağlantıyı keserek yanıt veriyor.
+        if (wantLazer && stage == Stage.Search) openTimedOut()
+    }
+
+    fun openTimedOut() {
+        if (control && wantLazer) { wantLazer = false; remoteNote = "Lazer TV'de açılmadı. Kurulu ve güncel mi?" }
+        opening = false
+    }
     fun openTv() { opening = true; client.send(JSONObject().put("t", "open")) }
 
     fun changeSubs(s: Subs) {
@@ -187,7 +323,7 @@ class PhoneActivity : ComponentActivity(), PhoneClient.Listener, NsdManager.Disc
     fun toggleCursor() {
         cursorOn = !cursorOn; cursorBy = ""
         client.send(JSONObject().put("t", "cursor").put("on", cursorOn))
-        if (cursorOn) laser.start() else laser.stop()
+        syncLaser()
     }
 
     fun button(b: Int, down: Boolean) =
@@ -236,17 +372,19 @@ class PhoneActivity : ComponentActivity(), PhoneClient.Listener, NsdManager.Disc
     override fun onReady(cursor: Boolean, by: String) {
         stage = Stage.Remote; cursorOn = cursor; cursorBy = if (cursor) "" else by
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        if (cursor) laser.start()
+        syncLaser()
     }
     override fun onMessage(m: JSONObject) {
-        if (m.optString("t") == "cursor") { cursorOn = false; cursorBy = m.optString("by"); laser.stop() }
+        if (m.optString("t") == "cursor") { cursorOn = false; cursorBy = m.optString("by"); syncLaser() }
         if (m.optString("t") == "away") {
             away = true; opening = false; canOpen = m.optBoolean("can", true)
-            laser.stop(); voice.cancel(); field = null; media = null; spoken = null
+            syncLaser(); voice.cancel(); field = null; media = null; spoken = null
+            if (front && remote.known(tvName.removePrefix(NAME_PREFIX))) openControl(byItself = true)
         }
         if (m.optString("t") == "state") {
-            if (away) { away = false; opening = false; if (cursorOn) laser.start() }
-             pageWidth = m.optInt("width", 1360); tvUi = m.optDouble("ui", 1.0).toFloat()
+            if (away) { away = false; opening = false; syncLaser() }
+            if (controlAuto || wantLazer) closeControl()
+            pageWidth = m.optInt("width", 1360); tvUi = m.optDouble("ui", 1.0).toFloat()
             m.optJSONObject("subs")?.let { subs = Subs(it.optString("mode", "own"), it.optInt("size", 100), it.optString("color", "white"), it.optString("back", "half"), it.optInt("bottom", 7)) }
         }
         if (m.optString("t") == "options") m.optJSONObject("opts")?.let { all ->
@@ -269,38 +407,20 @@ class PhoneActivity : ComponentActivity(), PhoneClient.Listener, NsdManager.Disc
             draft = TextFieldValue(s, TextRange(s.length)); spoken = null
         }
     }
-    override fun onClosed(reason: String?) { if (stage != Stage.Search) { leave(); error = reason } }
+    override fun onClosed(reason: String?) {
+        if (stage == Stage.Search) return
+        val name = tvName.removePrefix(NAME_PREFIX)
+        leave(); error = reason
+        if (front && remote.known(name)) openControl(name, true)
+    }
 
     override fun onKeyDown(code: Int, e: KeyEvent): Boolean {
+        val volume = code == KeyEvent.KEYCODE_VOLUME_UP || code == KeyEvent.KEYCODE_VOLUME_DOWN
+        if (volume && control && link == Link.On) { remoteKey(code); return true }
         if (stage == Stage.Remote) when (code) {
             KeyEvent.KEYCODE_VOLUME_UP -> { key("volup"); return true }
             KeyEvent.KEYCODE_VOLUME_DOWN -> { key("voldown"); return true }
         }
         return super.onKeyDown(code, e)
     }
-
-    // --- TV keşfi ---
-    override fun onServiceFound(i: NsdServiceInfo) = runOnUiThread {
-        if (!discovering || watchers.containsKey(i.serviceName)) return@runOnUiThread
-        val cb = object : NsdManager.ServiceInfoCallback {
-            override fun onServiceInfoCallbackRegistrationFailed(e: Int) {}
-            override fun onServiceUpdated(s: NsdServiceInfo) {
-                tvs[i.serviceName] = s
-                if (auto && stage == Stage.Search && client.known(i.serviceName)) { auto = false; connect(i.serviceName) }
-            }
-            override fun onServiceLost() { tvs.remove(i.serviceName) }
-            override fun onServiceInfoCallbackUnregistered() {}
-        }
-        watchers[i.serviceName] = cb
-        nsd.registerServiceInfoCallback(i, mainExecutor, cb)
-    }
-    override fun onServiceLost(i: NsdServiceInfo) = runOnUiThread {
-        watchers.remove(i.serviceName)?.let { runCatching { nsd.unregisterServiceInfoCallback(it) } }
-        tvs.remove(i.serviceName)
-        Unit
-    }
-    override fun onDiscoveryStarted(t: String) {}
-    override fun onDiscoveryStopped(t: String) {}
-    override fun onStartDiscoveryFailed(t: String, e: Int) = runOnUiThread { discovering = false; error = "Ağ taraması başlatılamadı ($e)" }
-    override fun onStopDiscoveryFailed(t: String, e: Int) {}
 }
